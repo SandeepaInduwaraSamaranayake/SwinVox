@@ -73,6 +73,8 @@ To test SwinVox, you can use the following command:
 python3 runner.py --test --weights=/path/to/pretrained/model.pth
 ```
 
+See [FIXES.md](FIXES.md) for the evaluation protocol, tests and experiment commands.
+
 ## License
 
 This project is open sourced under MIT license.

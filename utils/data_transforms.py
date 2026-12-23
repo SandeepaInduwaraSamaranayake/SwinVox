@@ -450,3 +450,38 @@ class RandomBackground(object):
             processed_images = np.append(processed_images, [img], axis=0)
 
         return processed_images
+
+
+class ToColorOrder(object):
+    """cv2 loads BGR(A); ImageNet-pretrained weights expect RGB."""
+    def __init__(self, order):
+        if order not in ('RGB', 'BGR'):
+            raise ValueError(f'Unknown COLOR_ORDER {order}')
+        self.order = order
+
+    def __call__(self, rendering_images):
+        if self.order == 'RGB':
+            return rendering_images[..., ::-1].copy()
+        return rendering_images
+
+
+def build_transforms(cfg, train):
+    """The single preprocessing definition for training, validation and test."""
+    img_size = cfg.CONST.IMG_H, cfg.CONST.IMG_W
+    crop_size = cfg.CONST.CROP_IMG_H, cfg.CONST.CROP_IMG_W
+    if not train:
+        steps = [CenterCrop(img_size, crop_size),
+                 RandomBackground(cfg.TEST.RANDOM_BG_COLOR_RANGE)]
+    else:
+        steps = [RandomCrop(img_size, crop_size),
+                 RandomBackground(cfg.TRAIN.RANDOM_BG_COLOR_RANGE),
+                 ColorJitter(cfg.TRAIN.BRIGHTNESS, cfg.TRAIN.CONTRAST, cfg.TRAIN.SATURATION),
+                 RandomNoise(cfg.TRAIN.NOISE_STD)]
+        if cfg.TRAIN.RANDOM_FLIP:
+            steps.append(RandomFlip())
+        if cfg.TRAIN.RANDOM_PERMUTE_RGB:
+            steps.append(RandomPermuteRGB())  # before Normalize: statistics are per channel
+    steps += [ToColorOrder(cfg.DATASET.COLOR_ORDER),
+              Normalize(mean=cfg.DATASET.MEAN, std=cfg.DATASET.STD),
+              ToTensor()]
+    return Compose(steps)

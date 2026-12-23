@@ -3,3 +3,4 @@ output/*
 __pycache__/*
 .style.yapf
 .yapfignore
+**/__pycache__/

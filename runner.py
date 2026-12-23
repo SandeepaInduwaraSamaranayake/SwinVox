@@ -4,9 +4,10 @@
 # Developed by Haozhe Xie <cshzxie@gmail.com>
 # Modified by Sandeepa Samaranayake <sandeepasamaranayake@outlook.com>
 
+import ast
+import json
 import logging
 import matplotlib
-import numpy as np
 import os
 import sys
 # Fix problem: no $DISPLAY environment variable
@@ -15,6 +16,7 @@ matplotlib.use('Agg')
 from argparse import ArgumentParser
 from pprint import pprint
 
+import utils.checkpoint
 from config import cfg
 from core.train import train_net
 from core.test import test_net
@@ -34,11 +36,11 @@ def get_args_from_command_line():
     parser.add_argument('--batch-size',
                         dest='batch_size',
                         help='name of the net',
-                        default=cfg.CONST.BATCH_SIZE,
+                        default=None,
                         type=int)
-    parser.add_argument('--epoch', dest='epoch', help='number of epoches', default=cfg.TRAIN.NUM_EPOCHS, type=int)
+    parser.add_argument('--epoch', dest='epoch', help='number of epoches', default=None, type=int)
     parser.add_argument('--weights', dest='weights', help='Initialize network from the weights file', default=None)
-    parser.add_argument('--out', dest='out_path', help='Set output path', default=cfg.DIR.OUT_PATH)
+    parser.add_argument('--out', dest='out_path', help='Set output path', default=None)
     parser.add_argument('--lr_find', 
                         dest='lr_find', 
                         help='Run Learning Rate Finder', 
@@ -47,8 +49,33 @@ def get_args_from_command_line():
                         dest='optuna_tune', 
                         help='Run Optuna hyperparameter tuning', 
                         action='store_true')
+    parser.add_argument('--split', choices=['val', 'test'], default='test', help='Split used with --test')
+    parser.add_argument('--views', type=int, default=None, help='Number of input views')
+    parser.add_argument('--config-file', help='JSON file of {"SECTION.KEY": value} overrides')
+    parser.add_argument('--set', nargs='*', default=[], metavar='SECTION.KEY=VALUE', help='Config overrides')
     args = parser.parse_args()
     return args
+
+
+def apply_overrides(args):
+    overrides = {}
+    if args.config_file:
+        with open(args.config_file, encoding='utf-8') as file:
+            overrides.update(json.load(file))
+    for item in args.set:
+        key, text = item.split('=', 1)
+        try:
+            overrides[key] = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            overrides[key] = text
+    for key, value in overrides.items():
+        *path, leaf = key.split('.')
+        node = cfg
+        for part in path:
+            node = node[part]
+        if leaf not in node:
+            raise KeyError(f'Unknown config key {key}')
+        node[leaf] = value
 
 
 def main():
@@ -57,8 +84,12 @@ def main():
 
     if args.gpu_id is not None:
         cfg.CONST.DEVICE = args.gpu_id
-    if not args.randomize:
-        np.random.seed(cfg.CONST.RNG_SEED)
+    apply_overrides(args)
+    if args.randomize:
+        cfg.CONST.RNG_SEED = int.from_bytes(os.urandom(4), 'little')
+    utils.checkpoint.seed_everything(cfg.CONST.RNG_SEED)
+    if args.views is not None:
+        cfg.CONST.N_VIEWS_RENDERING = args.views
     if args.batch_size is not None:
         cfg.CONST.BATCH_SIZE = args.batch_size
     if args.epoch is not None:
@@ -81,7 +112,7 @@ def main():
 
     if args.optuna_tune:
         optuna_tune(cfg)
-        logging.info('Then run normal training with updated config_best.py.')
+        logging.info('Then train with --config-file <out>/best_params.json.')
         sys.exit(0)
 
     # Print config
@@ -93,7 +124,7 @@ def main():
         train_net(cfg)
     else:
         if 'WEIGHTS' in cfg.CONST and os.path.exists(cfg.CONST.WEIGHTS):
-            test_net(cfg)
+            test_net(cfg, output_dir=cfg.DIR.OUT_PATH, split=args.split)
         else:
             logging.error('Please specify the file path of checkpoint.')
             sys.exit(2)

@@ -57,6 +57,10 @@ class ShapeNetDataset(torch.utils.data.dataset.Dataset):
         rendering_image_paths = self.file_list[idx]['rendering_images']
         volume_path = self.file_list[idx]['volume']
 
+        if len(rendering_image_paths) < self.n_views_rendering:
+            raise ValueError(f'{sample_name}: {len(rendering_image_paths)} views available, '
+                             f'{self.n_views_rendering} requested')
+
         # Get data of rendering images
         if self.dataset_type == DatasetType.TRAIN:
             selected_rendering_image_paths = [
@@ -136,6 +140,9 @@ class ShapeNetDataLoader:
             # Get file list of rendering images
             img_file_path = self.rendering_image_path_template % (taxonomy_folder_name, sample_name, 0)
             img_folder = os.path.dirname(img_file_path)
+            if not os.path.isdir(img_folder):
+                logging.warning('Ignore sample %s/%s since image folder not exists.' % (taxonomy_folder_name, sample_name))
+                continue
             total_views = len(os.listdir(img_folder))
             rendering_image_indexes = range(total_views)
             rendering_images_file_path = []
@@ -192,7 +199,7 @@ class Pascal3dDataset(torch.utils.data.dataset.Dataset):
         rendering_image = cv2.imread(rendering_image_path, cv2.IMREAD_UNCHANGED).astype(np.float32) / 255.
 
         if len(rendering_image.shape) < 3:
-            logging.warn('[WARN] %s It seems the image file %s is grayscale.' % (rendering_image_path))
+            logging.warning('It seems the image file %s is grayscale.' % (rendering_image_path,))
             rendering_image = np.stack((rendering_image, ) * 3, -1)
 
         # Get data of volume

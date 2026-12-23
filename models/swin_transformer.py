@@ -23,35 +23,23 @@ class SwinTransformer(nn.Module):
             out_indices=self.cfg.NETWORK.SWIN_T_STAGES  # Use config stages - multi-scale features
         )
 
-        # Modify patch_embed.proj for custom in_channels
-        # replaces the original SwinT's patch_embed.proj layer with a new Conv2d layer. 
-        # Allows to handle different number of in_channels (like RGBA)
-        embed_dim = self.model.patch_embed.proj.out_channels
-        original_proj = self.model.patch_embed.proj
-        self.model.patch_embed.proj = nn.Conv2d(
-            in_channels, 
-            embed_dim,
-            kernel_size=original_proj.kernel_size, 
-            stride=original_proj.stride, 
-            padding=original_proj.padding
-        )
-
-        # Initialize weights for custom in_channels( 4 like RGBA instead of 3 for RGB)
-        if in_channels != 3 and pretrained:
-            pretrained_weights = original_proj.weight.clone()  # [embed_dim, 3, 4, 4]
-            new_weights = torch.zeros([embed_dim, in_channels, 4, 4], device=pretrained_weights.device)
-            for i in range(min(in_channels, 3)):
-                new_weights[:, i, :, :] = pretrained_weights[:, i, :, :]
-            if in_channels > 3:
-                new_weights[:, 3:, :, :] = pretrained_weights[:, :in_channels-3, :, :].mean(dim=1, keepdim=True)
-            self.model.patch_embed.proj.weight = nn.Parameter(new_weights)
-            if original_proj.bias is not None:
-                self.model.patch_embed.proj.bias = nn.Parameter(original_proj.bias.clone())
-        else:
-            if not pretrained:
-                nn.init.xavier_uniform_(self.model.patch_embed.proj.weight)
-                if self.model.patch_embed.proj.bias is not None:
-                    nn.init.zeros_(self.model.patch_embed.proj.bias)
+        # Replace the patch embedding ONLY for non-RGB input. Replacing it for RGB would
+        # silently discard the pretrained weights.
+        if in_channels != 3:
+            original_proj = self.model.patch_embed.proj
+            new_proj = nn.Conv2d(in_channels, original_proj.out_channels,
+                                 kernel_size=original_proj.kernel_size,
+                                 stride=original_proj.stride,
+                                 padding=original_proj.padding)
+            if pretrained:
+                with torch.no_grad():
+                    n = min(in_channels, 3)
+                    new_proj.weight.zero_()
+                    new_proj.weight[:, :n] = original_proj.weight[:, :n]
+                    if in_channels > 3:
+                        new_proj.weight[:, 3:] = original_proj.weight.mean(dim=1, keepdim=True)
+                    new_proj.bias.copy_(original_proj.bias)
+            self.model.patch_embed.proj = new_proj
 
         # Output channels and spatial dims
         # number of output channels for each selected stage from the Swin Transformer

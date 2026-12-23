@@ -1,273 +1,137 @@
 # -*- coding: utf-8 -*-
 #
-# Developed by Haozhe Xie <cshzxie@gmail.com>
-# Modified  by Sandeepa Samaranayake <sandeepasamaranayake@outlook.com>
+# Developed by Sandeepa Samaranayake <sandeepasamaranayake@outlook.com>
+
+"""Evaluation. Loss, IoU, voxel F1 and surface F-Score for one dataset split."""
 
 import json
-import numpy as np
 import logging
-import torch
-import torch.backends.cudnn
-import torch.utils.data
 import os
 
+import torch
+import torch.utils.data
+
+import utils.checkpoint
 import utils.data_loaders
 import utils.data_transforms
 import utils.helpers
 
+from core.forward import forward_volumes
 from models.encoder import Encoder
 from models.decoder import Decoder
 from models.refiner import Refiner
 from models.merger import Merger
-from utils.average_meter import AverageMeter
+from utils.evaluator import Evaluator
 
-def test_net(cfg,
-             epoch_idx=-1,
-             output_dir=None,
-             test_data_loader=None,
-             test_writer=None,
-             encoder=None,
-             decoder=None,
-             refiner=None,
-             merger=None):
-    # Enable the inbuilt cudnn auto-tuner to find the best algorithm to use
-    # for the hardware to speedup the training.
-    torch.backends.cudnn.benchmark = True
 
-    # Load taxonomies (categories) of dataset
-    taxonomies = []
-    with open(cfg.DATASETS[cfg.DATASET.TEST_DATASET.upper()].TAXONOMY_FILE_PATH, encoding='utf-8') as file:
-        taxonomies = json.loads(file.read())
-    taxonomies = {t['taxonomy_id']: t for t in taxonomies}
-
-    # Set up data loader if it wasn't already provided
-    if test_data_loader is None:
-        # Set up data augmentation
-        # Deterministic transforms (CenterCrop, Normalize) and shuffle=False to ensure 
-        # consistent and reproducible evaluation results.
-        IMG_SIZE = cfg.CONST.IMG_H, cfg.CONST.IMG_W
-        CROP_SIZE = cfg.CONST.CROP_IMG_H, cfg.CONST.CROP_IMG_W
-        test_transforms = utils.data_transforms.Compose([
-            utils.data_transforms.CenterCrop(IMG_SIZE, CROP_SIZE),
-            utils.data_transforms.RandomBackground(cfg.TEST.RANDOM_BG_COLOR_RANGE),
-            utils.data_transforms.Normalize(mean=cfg.DATASET.MEAN, std=cfg.DATASET.STD),
-            utils.data_transforms.ToTensor(),
-        ])
-
-        dataset_loader = utils.data_loaders.DATASET_LOADER_MAPPING[cfg.DATASET.TEST_DATASET](cfg)
-        test_data_loader = torch.utils.data.DataLoader(dataset=dataset_loader.get_dataset(
-            utils.data_loaders.DatasetType.TEST, cfg.CONST.N_VIEWS_RENDERING, test_transforms),
-                                                       batch_size=1,
-                                                       num_workers=cfg.CONST.NUM_WORKER,
-                                                       pin_memory=True,
-                                                       shuffle=False)
-
-    # Set up networks (Instantiate core network modules if not passed)
-    if decoder is None or encoder is None:
-        encoder = Encoder(cfg)
-        decoder = Decoder(cfg)
-        refiner = Refiner(cfg)
-        merger = Merger(cfg)
-
-        if torch.cuda.is_available():
-            encoder = torch.nn.DataParallel(encoder).cuda()
-            decoder = torch.nn.DataParallel(decoder).cuda()
-            refiner = torch.nn.DataParallel(refiner).cuda()
-            merger = torch.nn.DataParallel(merger).cuda()
-
-        # Load state dictionaries from a saved checkpoint.
-        # Allows evaluating pre-trained models.
+def test_net(cfg, epoch_idx=-1, output_dir=None, test_data_loader=None, test_writer=None,
+             encoder=None, decoder=None, refiner=None, merger=None, split='test', surface=None):
+    """Return the Evaluator summary. Without models, loads cfg.CONST.WEIGHTS."""
+    use_merger = True
+    loaded = encoder is None or decoder is None
+    if loaded:
         logging.info(f'Loading weights from {cfg.CONST.WEIGHTS} ...')
-        checkpoint = torch.load(cfg.CONST.WEIGHTS)
+        checkpoint = utils.checkpoint.read(cfg.CONST.WEIGHTS)
+        cfg = utils.checkpoint.apply_arch(cfg, checkpoint)
+        cfg.NETWORK.PRETRAINED = False  # every weight comes from the checkpoint
         epoch_idx = checkpoint['epoch_idx']
-        encoder.load_state_dict(checkpoint['encoder_state_dict'])
-        decoder.load_state_dict(checkpoint['decoder_state_dict'])
+        if checkpoint.get('max_train_views') == 1 and cfg.CONST.N_VIEWS_RENDERING > 1:
+            logging.warning('Merger was never trained (single-view checkpoint): averaging views.')
+            use_merger = False
+        encoder, decoder = Encoder(cfg), Decoder(cfg)
+        refiner, merger = Refiner(cfg), Merger(cfg)
+        utils.checkpoint.load_models(checkpoint, dict(encoder=encoder, decoder=decoder,
+                                                      refiner=refiner, merger=merger))
+        attention = encoder.cross_view_attention
+        if not use_merger and attention is not None:
+            attention.independent_views = True  # ignored by 'spatial', which is identity untrained
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        encoder, decoder, refiner, merger = (m.to(device) for m in (encoder, decoder, refiner, merger))
 
-        if cfg.NETWORK.USE_REFINER:
-            refiner.load_state_dict(checkpoint['refiner_state_dict'])
-        if cfg.NETWORK.USE_MERGER:
-            merger.load_state_dict(checkpoint['merger_state_dict'])
+    if test_data_loader is None:
+        name = cfg.DATASET.TEST_DATASET
+        dataset_type = utils.data_loaders.DatasetType[split.upper()]
+        dataset = utils.data_loaders.DATASET_LOADER_MAPPING[name](cfg).get_dataset(
+            dataset_type, cfg.CONST.N_VIEWS_RENDERING,
+            utils.data_transforms.build_transforms(cfg, train=False))
+        test_data_loader = torch.utils.data.DataLoader(
+            dataset, batch_size=1, num_workers=cfg.CONST.NUM_WORKER, pin_memory=True, shuffle=False)
 
-    # Set up loss functions
+    with open(cfg.DATASETS[cfg.DATASET.TEST_DATASET.upper()].TAXONOMY_FILE_PATH, encoding='utf-8') as file:
+        taxonomies = {t['taxonomy_id'] if 'taxonomy_id' in t else t['taxonomy_name']: t
+                      for t in json.load(file)}
+
+    evaluator = Evaluator(eval_thresh=cfg.TEST.EVAL_THRESH, sweep=cfg.TEST.VOXEL_THRESH,
+                          surface=cfg.TEST.SURFACE if surface is None else surface,
+                          taus=cfg.TEST.FSCORE_TAUS, n_points=cfg.TEST.N_SURFACE_POINTS,
+                          seed=cfg.CONST.RNG_SEED, ceiling=cfg.TEST.FSCORE_CEILING)
     bce_loss = torch.nn.BCEWithLogitsLoss()
+    losses = {'coarse': 0.0, 'final': 0.0}
 
-    # Testing loop
+    for model in (encoder, decoder, refiner, merger):
+        model.eval()
+
     n_samples = len(test_data_loader)
-    test_iou = dict()
-    test_fscore = dict()
-    encoder_losses = AverageMeter()
-    refiner_losses = AverageMeter()
-
-    # Switch models to evaluation mode
-    encoder.eval()
-    decoder.eval()
-    refiner.eval()
-    merger.eval()
-
-    for sample_idx, (taxonomy_id, sample_name, rendering_images, ground_truth_volume) in enumerate(test_data_loader):
+    for sample_idx, (taxonomy_id, sample_name, images, ground_truth) in enumerate(test_data_loader):
         taxonomy_id = taxonomy_id[0] if isinstance(taxonomy_id[0], str) else taxonomy_id[0].item()
         sample_name = sample_name[0]
 
-        # with torch.no_grad() context manager disables gradient computation, 
-        # which saves memory and speeds up inference, as don't need to 
-        # compute gradients during evaluation.
         with torch.no_grad():
-            # Get data from data loader and move to GPU
-            rendering_images = utils.helpers.var_or_cuda(rendering_images)
-            ground_truth_volume = utils.helpers.var_or_cuda(ground_truth_volume)
+            images = utils.helpers.var_or_cuda(images)
+            ground_truth = utils.helpers.var_or_cuda(ground_truth)
+            coarse, final, _ = forward_volumes(cfg, encoder, decoder, refiner, merger,
+                                               images, epoch_idx, use_merger)
+            # Same scale as the training losses (no x10).
+            losses['coarse'] += bce_loss(coarse, ground_truth).item()
+            losses['final'] += bce_loss(final, ground_truth).item()
+            probability = torch.sigmoid(final)
 
-            # Test the encoder, decoder, refiner and merger
-            image_features = encoder(rendering_images)
-            raw_features, generated_volume = decoder(image_features)
+        row = evaluator.add(taxonomy_id, sample_name, probability[0].cpu().numpy(),
+                            ground_truth[0].cpu().numpy())
 
-            if cfg.NETWORK.USE_MERGER and epoch_idx >= cfg.TRAIN.EPOCH_START_USE_MERGER:
-                generated_volume = merger(raw_features, generated_volume)
-            else:
-                generated_volume = torch.mean(generated_volume, dim=1)
-            encoder_loss = bce_loss(generated_volume, ground_truth_volume) * 10
+        if output_dir and test_writer and sample_idx < 3:
+            img_dir = os.path.join(output_dir, 'images')
+            gv = utils.helpers.get_volume_views(probability.cpu().numpy(), img_dir, 'GV', sample_idx, epoch_idx)
+            test_writer.add_image(f'Model{sample_idx:02d}/Reconstructed', gv, epoch_idx)
+            gt = utils.helpers.get_volume_views(ground_truth.cpu().numpy(), img_dir, 'GT', sample_idx, epoch_idx)
+            test_writer.add_image(f'Model{sample_idx:02d}/GroundTruth', gt, epoch_idx)
 
-            if cfg.NETWORK.USE_REFINER and epoch_idx >= cfg.TRAIN.EPOCH_START_USE_REFINER:
-                generated_volume = refiner(generated_volume)
-                refiner_loss = bce_loss(generated_volume, ground_truth_volume) * 10
-            else:
-                refiner_loss = encoder_loss
+        logging.debug(f'Sample[{sample_idx + 1}/{n_samples}] {taxonomy_id}/{sample_name} {row}')
 
-            # Append loss and accuracy to average metrics
-            encoder_losses.update(encoder_loss.item())
-            refiner_losses.update(refiner_loss.item())
+    summary = evaluator.summary()
+    summary['split'] = split
+    summary['n_views'] = cfg.CONST.N_VIEWS_RENDERING
+    summary['loss'] = {k: v / n_samples for k, v in losses.items()}
+    print_summary(cfg, summary, taxonomies)
 
-            # Apply sigmoid to generated_volume BEFORE calculating IoU and F-score
-            # sigmoid activation function to convert these logits into probabilities between 0 and 1
-            generated_volume_prob = torch.sigmoid(generated_volume)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+        path = os.path.join(output_dir, f'metrics_{split}_epoch{epoch_idx + 1:03d}.json')
+        with open(path, 'w', encoding='utf-8') as file:
+            json.dump(summary, file, indent=2)
 
-            # IoU and F-score per sample
-            sample_iou = []
-            sample_fscore = []
-            for th in cfg.TEST.VOXEL_THRESH:
-                # binarize the generated_volume_prob
-                _volume = torch.ge(generated_volume_prob, th).float()
-                # Calculate IoU
-                intersection = torch.sum(_volume.mul(ground_truth_volume)).float()
-                union = torch.sum(torch.ge(_volume.add(ground_truth_volume), 1)).float()
-                # Handle edge case: if union is 0, IoU is 1.0 if intersection is also 0, else 0.0
-                sample_iou.append(1.0 if union.item() == 0 and intersection.item() == 0 else (intersection / union).item() if union.item() > 0 else 0.0)
-
-                # Calculate F-score components (TP, FP, FN)
-                tp = torch.sum(_volume * ground_truth_volume).float()        # True Positives: _volume == 1 and ground_truth_volume == 1
-                fp = torch.sum(_volume * (1 - ground_truth_volume)).float()  # False Positives: _volume == 1 and ground_truth_volume == 0
-                fn = torch.sum((1 - _volume) * ground_truth_volume).float()  # False Negatives: _volume == 0 and ground_truth_volume == 1
-                
-                # Calculate Precision and Recall with epsilon for numerical stability
-                precision = tp / (tp + fp + 1e-8)
-                recall = tp / (tp + fn + 1e-8)
-                f1 = 2 * precision * recall / (precision + recall + 1e-8)
-                sample_fscore.append(f1.item())
-
-            # IoU per taxonomy
-            if taxonomy_id not in test_iou:
-                test_iou[taxonomy_id] = {'n_samples': 0, 'iou': []}
-            test_iou[taxonomy_id]['n_samples'] += 1
-            test_iou[taxonomy_id]['iou'].append(sample_iou)
-
-            # F-score per taxonomy
-            if taxonomy_id not in test_fscore:
-                test_fscore[taxonomy_id] = {'n_samples': 0, 'fscore': []}
-            test_fscore[taxonomy_id]['n_samples'] += 1
-            test_fscore[taxonomy_id]['fscore'].append(sample_fscore)
-
-            # Append generated volumes to TensorBoard
-            if output_dir and test_writer and sample_idx < 3:
-                img_dir = os.path.join(output_dir, 'images')
-                os.makedirs(img_dir, exist_ok=True)
-                # Volume Visualization: Use probability volume for visualization
-                gv = utils.helpers.get_volume_views(generated_volume_prob.cpu().numpy(), img_dir, 'GV', sample_idx, epoch_idx)
-                test_writer.add_image(f'Model{sample_idx:02d}/Reconstructed', gv, epoch_idx)
-
-                gt = utils.helpers.get_volume_views(ground_truth_volume.cpu().numpy(), img_dir, 'GT', sample_idx, epoch_idx)
-                test_writer.add_image(f'Model{sample_idx:02d}/GroundTruth', gt, epoch_idx)
-
-            # Print sample loss, IoU, and F-score
-            logging.info(f'Test[{sample_idx + 1}/{n_samples}] Taxonomy = {taxonomy_id} Sample = {sample_name} '
-                         f'EDLoss = {encoder_loss.item():.4f} RLoss = {refiner_loss.item():.4f} '
-                         f'IoU = {[f"{si:.4f}" for si in sample_iou]} F-score = {[f"{sf:.4f}" for sf in sample_fscore]}')
-
-    # Output testing results for IoU
-    mean_iou = []
-    for taxonomy_id in test_iou:
-        test_iou[taxonomy_id]['iou'] = np.mean(test_iou[taxonomy_id]['iou'], axis=0)
-        mean_iou.append(test_iou[taxonomy_id]['iou'] * test_iou[taxonomy_id]['n_samples'])
-    mean_iou = np.sum(mean_iou, axis=0) / n_samples
-
-    # Output testing results for F-score
-    mean_fscore = []
-    for taxonomy_id in test_fscore:
-        test_fscore[taxonomy_id]['fscore'] = np.mean(test_fscore[taxonomy_id]['fscore'], axis=0)
-        mean_fscore.append(test_fscore[taxonomy_id]['fscore'] * test_fscore[taxonomy_id]['n_samples'])
-    mean_fscore = np.sum(mean_fscore, axis=0) / n_samples
-
-    # Print header for IoU
-    print('============================ TEST RESULTS (IoU) ============================')
-    print('Taxonomy', end='\t')
-    print('#Sample', end='\t')
-    print('Baseline', end='\t')
-    for th in cfg.TEST.VOXEL_THRESH:
-        print(f't={th:.2f}', end='\t')
-    print()
-    # Print body for IoU
-    for taxonomy_id in test_iou:
-        print(f'{taxonomies[taxonomy_id]["taxonomy_name"].ljust(8)}', end='\t')
-        print(f'{test_iou[taxonomy_id]["n_samples"]}', end='\t')
-        if 'baseline' in taxonomies[taxonomy_id]:
-            baseline_key = f"{cfg.CONST.N_VIEWS_RENDERING}-view"
-            if baseline_key in taxonomies[taxonomy_id]["baseline"]:
-              print(f'{taxonomies[taxonomy_id]["baseline"][baseline_key]:.4f}', end='\t\t')
-            else:
-              print('N/a', end='\t\t')
-        else:
-            print('N/a', end='\t\t')
-
-        for ti in test_iou[taxonomy_id]['iou']:
-            print(f'{ti:.4f}', end='\t')
-        print()
-
-    # Print mean IoU for each threshold
-    print('Overall ', end='\t\t\t\t')
-    for mi in mean_iou:
-        print(f'{mi:.4f}', end='\t')
-    print('\n')
-
-    # Print header for F-score
-    print('========================== TEST RESULTS (F-score) ==========================')
-    print('Taxonomy', end='\t')
-    print('#Sample', end='\t')
-    print('Baseline', end='\t')
-    for th in cfg.TEST.VOXEL_THRESH:
-        print(f't={th:.2f}', end='\t')
-    print()
-    # Print body for F-score
-    for taxonomy_id in test_fscore:
-        print(f'{taxonomies[taxonomy_id]["taxonomy_name"].ljust(8)}', end='\t')
-        print(f'{test_fscore[taxonomy_id]["n_samples"]}', end='\t')
-        # No baseline for F-score
-        print('N/a', end='\t\t')
-
-        for sf in test_fscore[taxonomy_id]['fscore']:
-            print(f'{sf:.4f}', end='\t')
-        print()
-
-    # Print mean F-score for each threshold
-    print('Overall ', end='\t\t\t\t')
-    for mf in mean_fscore:
-        print(f'{mf:.4f}', end='\t')
-    print('\n')
-
-    # Add testing results to TensorBoard
-    max_iou = np.max(mean_iou)
-    max_fscore = np.max(mean_fscore)
     if test_writer is not None:
-        test_writer.add_scalar('EncoderDecoder/EpochLoss', encoder_losses.avg, epoch_idx)
-        test_writer.add_scalar('Refiner/EpochLoss', refiner_losses.avg, epoch_idx)
-        test_writer.add_scalar('Refiner/IoU', max_iou, epoch_idx)
-        test_writer.add_scalar('Refiner/F-score', max_fscore, epoch_idx)
+        test_writer.add_scalar('EncoderDecoder/EpochLoss', summary['loss']['coarse'], epoch_idx + 1)
+        test_writer.add_scalar('Refiner/EpochLoss', summary['loss']['final'], epoch_idx + 1)
+        for key, value in summary['overall'].items():
+            test_writer.add_scalar(f'Metrics/{key}', value, epoch_idx + 1)
 
-    return max_iou
+    return summary
+
+
+def print_summary(cfg, summary, taxonomies):
+    columns = ['iou', 'voxel_f1'] + [f'fscore@{t:g}' for t in cfg.TEST.FSCORE_TAUS] + ['chamfer']
+    columns = [c for c in columns if c in summary['overall']]
+    baseline_key = f'{cfg.CONST.N_VIEWS_RENDERING}-view'
+    print(f'\n===== {summary["split"].upper()} RESULTS at fixed t={summary["eval_thresh"]:g} =====')
+    print('\t'.join(['Category', '#', '3D-R2N2 IoU'] + columns))
+    for taxonomy_id, row in summary['categories'].items():
+        info = taxonomies.get(taxonomy_id, {})
+        baseline = info.get('baseline', {}).get(baseline_key)
+        print('\t'.join([str(info.get('taxonomy_name', taxonomy_id)), str(row['n_samples']),
+                         f'{baseline:.4f}' if baseline is not None else 'N/a']
+                        + [f'{row[c]:.4f}' for c in columns]))
+    for label in ('overall', 'category_mean'):
+        print('\t'.join([label, '', ''] + [f'{summary[label][c]:.4f}' for c in columns]))
+    sweep = {k.split('@')[1]: round(v, 4) for k, v in summary['overall'].items() if k.startswith('sweep_')}
+    print(f'IoU sweep (diagnostic only, do not select on test): {sweep}\n')

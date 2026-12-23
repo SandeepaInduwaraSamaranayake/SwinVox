@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torchvision.models as models
 from models.swin_transformer import SwinTransformer
-from models.cross_view_attention import CrossViewAttention
+from models.cross_view_attention import CrossViewAttention, SpatialCrossViewAttention
 import logging
 
 
@@ -19,7 +19,8 @@ class Encoder(nn.Module):
         # ResNet Backbone
         # For capturing local, spatial features due to its convolutional nature and 
         # residual connections. 
-        resnet = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
+        pretrained = cfg.NETWORK.PRETRAINED
+        resnet = models.resnet50(weights=models.ResNet50_Weights.DEFAULT if pretrained else None)
         self.resnet = nn.Sequential(*list(resnet.children())[:7])  # Up to layer3
 
         # Swin Transformer Backbone
@@ -29,7 +30,7 @@ class Encoder(nn.Module):
             self.cfg,
             in_channels=3, 
             img_size=224, 
-            pretrained=True
+            pretrained=pretrained
         )
 
         # Channel Reduction - ResNet 1024 --> 256
@@ -80,7 +81,9 @@ class Encoder(nn.Module):
         # Cross-View Attention Layer
         # Helps the model understand the consistency and relationships between different 2D perspectives
         if self.cfg.NETWORK.USE_CROSS_VIEW_ATTENTION:
-          self.cross_view_attention = CrossViewAttention(cfg, in_channels=512)  # 256 + 256
+          attention = (SpatialCrossViewAttention if cfg.NETWORK.ATTENTION_MODE == 'spatial'
+                       else CrossViewAttention)
+          self.cross_view_attention = attention(cfg, in_channels=512)  # 256 + 256
         else:
             self.cross_view_attention = None
 
@@ -109,6 +112,22 @@ class Encoder(nn.Module):
             nn.BatchNorm2d(256),
             nn.ReLU()
         )
+
+    def backbone_parameters(self):
+        """Pretrained parameters (given the low learning rate)."""
+        yield from self.resnet.parameters()
+        yield from self.swin_transformer.model.parameters()
+
+    def init_new_layers(self, init_fn):
+        """Initialise only layers without pretrained weights.
+
+        Never call encoder.apply(init_fn): that overwrites ResNet and Swin.
+        CrossViewAttention initialises itself.
+        """
+        for name, child in self.named_children():
+            if name not in ('resnet', 'swin_transformer', 'cross_view_attention'):
+                child.apply(init_fn)
+        self.swin_transformer.layer_norm.apply(init_fn)
 
     def forward(self, rendering_images):
         # Input: [batch_size, n_views, img_c, img_h, img_w]

@@ -3,22 +3,26 @@
 # Developed by Haozhe Xie <cshzxie@gmail.com>
 # Modified by Sandeepa Samaranayake <sandeepasamaranayake@outlook.com>
 
-import os
+import json
 import logging
+import math
+import os
 import random
+from datetime import datetime as dt
+from time import time
+
 import torch
 import torch.backends.cudnn
 import torch.utils.data
-import torch.nn as nn
+from tensorboardX import SummaryWriter
+from torch.amp import autocast, GradScaler
 
+import utils.checkpoint
 import utils.data_loaders
 import utils.data_transforms
 import utils.helpers
 
-from datetime import datetime as dt
-from tensorboardX import SummaryWriter
-from time import time
-
+from core.forward import forward_volumes
 from core.test import test_net
 from models.encoder import Encoder
 from models.decoder import Decoder
@@ -26,351 +30,206 @@ from models.refiner import Refiner
 from models.merger import Merger
 from utils.average_meter import AverageMeter
 
-# Import for Automatic Mixed Precision (AMP)
-# Use both FP16 (half-precision) and FP32 (full-precision) floating-point types.
-# FP16 operations are faster and use less memory on compatible hardware(NVIDIA Tensor Cores).
-from torch.amp import autocast, GradScaler
+
+def build_models(cfg):
+    """Create the four networks, keeping pretrained backbone weights intact."""
+    encoder, decoder = Encoder(cfg), Decoder(cfg)
+    refiner, merger = Refiner(cfg), Merger(cfg)
+    encoder.init_new_layers(utils.helpers.init_weights)
+    for model in (decoder, refiner, merger):
+        model.apply(utils.helpers.init_weights)
+    return dict(encoder=encoder, decoder=decoder, refiner=refiner, merger=merger)
 
 
-def train_net(cfg):
-    # Enable the inbuilt cudnn auto-tuner to find the best algorithm to use 
-    # for the hardware to speedup the training.
-    torch.backends.cudnn.benchmark = True
+def build_optimizer(cfg, models):
+    """One optimizer. Parameters with no gradient (bypassed modules) are skipped entirely,
+    including their weight decay."""
+    encoder = utils.checkpoint.unwrap(models['encoder'])
+    backbone = list(encoder.backbone_parameters())
+    backbone_ids = {id(p) for p in backbone}
+    modules = [
+        ([p for p in encoder.parameters() if id(p) not in backbone_ids], cfg.TRAIN.ENCODER_LEARNING_RATE),
+        (backbone, cfg.TRAIN.BACKBONE_LEARNING_RATE),
+        (list(models['decoder'].parameters()), cfg.TRAIN.DECODER_LEARNING_RATE),
+        (list(models['refiner'].parameters()), cfg.TRAIN.REFINER_LEARNING_RATE),
+        (list(models['merger'].parameters()), cfg.TRAIN.MERGER_LEARNING_RATE),
+    ]
+    milestones = [cfg.TRAIN.ENCODER_LR_MILESTONES, cfg.TRAIN.ENCODER_LR_MILESTONES,
+                  cfg.TRAIN.DECODER_LR_MILESTONES, cfg.TRAIN.REFINER_LR_MILESTONES,
+                  cfg.TRAIN.MERGER_LR_MILESTONES]
+    groups, schedules = [], []
+    for (params, lr), steps in zip(modules, milestones):
+        # No weight decay on biases and normalisation parameters.
+        for decay, selected in ((cfg.TRAIN.WEIGHT_DECAY, [p for p in params if p.ndim > 1]),
+                                (0.0, [p for p in params if p.ndim <= 1])):
+            if selected:
+                groups.append({'params': selected, 'lr': lr, 'weight_decay': decay})
+                schedules.append(steps)
 
-    # Set up data augmentation to helps the model generalize better to unseen 
-    # data and prevents overfitting.
-    IMG_SIZE = cfg.CONST.IMG_H, cfg.CONST.IMG_W
-    CROP_SIZE = cfg.CONST.CROP_IMG_H, cfg.CONST.CROP_IMG_W
-    train_transforms = utils.data_transforms.Compose([
-        utils.data_transforms.RandomCrop(IMG_SIZE, CROP_SIZE),
-        utils.data_transforms.RandomBackground(cfg.TRAIN.RANDOM_BG_COLOR_RANGE),
-        utils.data_transforms.ColorJitter(cfg.TRAIN.BRIGHTNESS, cfg.TRAIN.CONTRAST, cfg.TRAIN.SATURATION),
-        utils.data_transforms.RandomNoise(cfg.TRAIN.NOISE_STD),
-        utils.data_transforms.Normalize(mean=cfg.DATASET.MEAN, std=cfg.DATASET.STD),
-        utils.data_transforms.RandomFlip(),
-        utils.data_transforms.RandomPermuteRGB(),
-        utils.data_transforms.ToTensor(),
-    ])
-    val_transforms = utils.data_transforms.Compose([
-        utils.data_transforms.CenterCrop(IMG_SIZE, CROP_SIZE),
-        utils.data_transforms.RandomBackground(cfg.TEST.RANDOM_BG_COLOR_RANGE),
-        utils.data_transforms.Normalize(mean=cfg.DATASET.MEAN, std=cfg.DATASET.STD),
-        utils.data_transforms.ToTensor(),
-    ])
-
-    # Set up data loader to fetch batches of images and their corresponding ground-truth volumes.
-    train_dataset_loader = utils.data_loaders.DATASET_LOADER_MAPPING[cfg.DATASET.TRAIN_DATASET](cfg)
-    val_dataset_loader = utils.data_loaders.DATASET_LOADER_MAPPING[cfg.DATASET.TEST_DATASET](cfg)
-    train_data_loader = torch.utils.data.DataLoader(dataset=train_dataset_loader.get_dataset(
-        utils.data_loaders.DatasetType.TRAIN, cfg.CONST.N_VIEWS_RENDERING, train_transforms),
-                                                    batch_size=cfg.CONST.BATCH_SIZE,
-                                                    num_workers=cfg.CONST.NUM_WORKER,
-                                                    pin_memory=True,
-                                                    shuffle=True,
-                                                    drop_last=True)
-    val_data_loader = torch.utils.data.DataLoader(dataset=val_dataset_loader.get_dataset(
-        utils.data_loaders.DatasetType.VAL, cfg.CONST.N_VIEWS_RENDERING, val_transforms),
-                                                  batch_size=1,
-                                                  num_workers=cfg.CONST.NUM_WORKER,
-                                                  pin_memory=True,
-                                                  shuffle=False)
-
-    # Set up networks (Instantiate core network modules)
-    encoder = Encoder(cfg)
-    decoder = Decoder(cfg)
-    refiner = Refiner(cfg)
-    merger = Merger(cfg)
-    # log parameter count
-    logging.info(f'Parameters in Encoder: {utils.helpers.count_parameters(encoder)}.')
-    logging.info(f'Parameters in Decoder: {utils.helpers.count_parameters(decoder)}.')
-    logging.info(f'Parameters in Refiner: {utils.helpers.count_parameters(refiner)}.')
-    logging.info(f'Parameters in Merger: {utils.helpers.count_parameters(merger)}.')
-
-    # Initialize weights of networks to ensure that the network weights start 
-    # from a reasonable distribution. CriticaL for model stability.
-    encoder.apply(utils.helpers.init_weights)
-    decoder.apply(utils.helpers.init_weights)
-    refiner.apply(utils.helpers.init_weights)
-    merger.apply(utils.helpers.init_weights)
-
-    # Set up solver (Optimizer) depending on the config that adjust the model's 
-    # weights during training to minimize the loss function.
-    if cfg.TRAIN.POLICY == 'adam':
-        encoder_solver = torch.optim.Adam(filter(lambda p: p.requires_grad, encoder.parameters()),
-                                          lr=cfg.TRAIN.ENCODER_LEARNING_RATE,
-                                          betas=cfg.TRAIN.BETAS,
-                                          weight_decay=cfg.TRAIN.WEIGHT_DECAY)
-        decoder_solver = torch.optim.Adam(decoder.parameters(),
-                                          lr=cfg.TRAIN.DECODER_LEARNING_RATE,
-                                          betas=cfg.TRAIN.BETAS,
-                                          weight_decay=cfg.TRAIN.WEIGHT_DECAY)
-        refiner_solver = torch.optim.Adam(refiner.parameters(),
-                                          lr=cfg.TRAIN.REFINER_LEARNING_RATE,
-                                          betas=cfg.TRAIN.BETAS,
-                                          weight_decay=cfg.TRAIN.WEIGHT_DECAY)
-        merger_solver = torch.optim.Adam(merger.parameters(),
-                                          lr=cfg.TRAIN.MERGER_LEARNING_RATE,
-                                          betas=cfg.TRAIN.BETAS,
-                                          weight_decay=cfg.TRAIN.WEIGHT_DECAY)
+    if cfg.TRAIN.POLICY == 'adamw':
+        optimizer = torch.optim.AdamW(groups, betas=cfg.TRAIN.BETAS)
+    elif cfg.TRAIN.POLICY == 'adam':
+        optimizer = torch.optim.Adam(groups, betas=cfg.TRAIN.BETAS)
     elif cfg.TRAIN.POLICY == 'sgd':
-        encoder_solver = torch.optim.SGD(filter(lambda p: p.requires_grad, encoder.parameters()),
-                                          lr=cfg.TRAIN.ENCODER_LEARNING_RATE,
-                                          momentum=cfg.TRAIN.MOMENTUM,
-                                          weight_decay=cfg.TRAIN.WEIGHT_DECAY)
-        decoder_solver = torch.optim.SGD(decoder.parameters(),
-                                          lr=cfg.TRAIN.DECODER_LEARNING_RATE,
-                                          momentum=cfg.TRAIN.MOMENTUM,
-                                          weight_decay=cfg.TRAIN.WEIGHT_DECAY)
-        refiner_solver = torch.optim.SGD(refiner.parameters(),
-                                          lr=cfg.TRAIN.REFINER_LEARNING_RATE,
-                                          momentum=cfg.TRAIN.MOMENTUM,
-                                          weight_decay=cfg.TRAIN.WEIGHT_DECAY)
-        merger_solver = torch.optim.SGD(merger.parameters(),
-                                          lr=cfg.TRAIN.MERGER_LEARNING_RATE,
-                                          momentum=cfg.TRAIN.MOMENTUM,
-                                          weight_decay=cfg.TRAIN.WEIGHT_DECAY)
+        optimizer = torch.optim.SGD(groups, momentum=cfg.TRAIN.MOMENTUM)
     else:
-        raise Exception('[FATAL] %s Unknown optimizer %s.' % (dt.now(), cfg.TRAIN.POLICY))
+        raise ValueError(f'Unknown optimizer {cfg.TRAIN.POLICY}')
 
-    # Set up learning rate scheduler to decay learning rates dynamically.
-    # MultiStepLR reduces the learning rate at predefined milestones (epochs), which 
-    # helps the model converge more effectively in later stages of training.
-    encoder_lr_scheduler = torch.optim.lr_scheduler.MultiStepLR(encoder_solver,
-                                                               milestones=cfg.TRAIN.ENCODER_LR_MILESTONES,
-                                                               gamma=cfg.TRAIN.GAMMA)
-    decoder_lr_scheduler = torch.optim.lr_scheduler.MultiStepLR(decoder_solver,
-                                                               milestones=cfg.TRAIN.DECODER_LR_MILESTONES,
-                                                               gamma=cfg.TRAIN.GAMMA)
-    refiner_lr_scheduler = torch.optim.lr_scheduler.MultiStepLR(refiner_solver,
-                                                               milestones=cfg.TRAIN.REFINER_LR_MILESTONES,
-                                                               gamma=cfg.TRAIN.GAMMA)
-    merger_lr_scheduler = torch.optim.lr_scheduler.MultiStepLR(merger_solver,
-                                                               milestones=cfg.TRAIN.MERGER_LR_MILESTONES,
-                                                               gamma=cfg.TRAIN.GAMMA)
+    def schedule(steps):
+        def factor(epoch):
+            warmup = min(1.0, (epoch + 1) / max(1, cfg.TRAIN.WARMUP_EPOCHS))
+            return warmup * cfg.TRAIN.GAMMA ** sum(epoch >= m for m in steps)
+        return factor
 
-    # Initialize GradScaler for mixed precision training
-    scaler = GradScaler(init_scale=2**16)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, [schedule(s) for s in schedules])
+    return optimizer, scheduler
 
-    # Move models to GPU (CUDA) if available and 
-    # distribute the computation across multiple GPUs
+
+def build_train_loader(cfg):
+    name = cfg.DATASET.TRAIN_DATASET
+    dataset = utils.data_loaders.DATASET_LOADER_MAPPING[name](cfg).get_dataset(
+        utils.data_loaders.DatasetType.TRAIN, cfg.CONST.N_VIEWS_RENDERING,
+        utils.data_transforms.build_transforms(cfg, train=True))
+    return torch.utils.data.DataLoader(
+        dataset, batch_size=cfg.CONST.BATCH_SIZE, num_workers=cfg.CONST.NUM_WORKER,
+        pin_memory=True, shuffle=True, drop_last=True, worker_init_fn=utils.checkpoint.seed_worker)
+
+
+def build_val_loader(cfg):
+    dataset = utils.data_loaders.DATASET_LOADER_MAPPING[cfg.DATASET.TEST_DATASET](cfg).get_dataset(
+        utils.data_loaders.DatasetType.VAL, cfg.CONST.N_VIEWS_RENDERING,
+        utils.data_transforms.build_transforms(cfg, train=False))
+    return torch.utils.data.DataLoader(dataset, batch_size=1, num_workers=cfg.CONST.NUM_WORKER,
+                                       pin_memory=True, shuffle=False)
+
+
+def train_step(cfg, models, optimizer, scaler, images, ground_truth, epoch_idx, device):
+    bce_loss = torch.nn.functional.binary_cross_entropy_with_logits
+    optimizer.zero_grad(set_to_none=True)
+    with autocast(device_type=device.type, enabled=device.type == 'cuda'):
+        coarse, final, refined = forward_volumes(cfg, images=images, epoch_idx=epoch_idx, **models)
+        coarse_loss = bce_loss(coarse, ground_truth)
+        final_loss = bce_loss(final, ground_truth) if refined else coarse_loss
+        total_loss = coarse_loss + final_loss if refined else coarse_loss
+    scaler.scale(total_loss).backward()
+    scaler.unscale_(optimizer)
+    for model in models.values():
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=cfg.TRAIN.GRAD_CLIP)
+    scaler.step(optimizer)
+    scaler.update()
+    return coarse_loss.item(), final_loss.item()
+
+
+def train_net(cfg, epoch_callback=None):
+    """Train, validating each epoch. Returns the best validation IoU at cfg.TEST.EVAL_THRESH.
+
+    The test split is never read here.
+    """
+    torch.backends.cudnn.benchmark = True
+    utils.checkpoint.seed_everything(cfg.CONST.RNG_SEED)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    if device.type == 'cuda':
-        encoder = torch.nn.DataParallel(encoder).to(device)
-        decoder = torch.nn.DataParallel(decoder).to(device)
-        refiner = torch.nn.DataParallel(refiner).to(device)
-        merger  = torch.nn.DataParallel(merger).to(device)
 
-    # Set up loss functions (Binary Cross-Entropy with Logits Loss)
-    # BCEWithLogitsLoss is suitable for binary classification tasks
-    bce_loss = torch.nn.BCEWithLogitsLoss()
-
-    # Load pretrained model if exists (Resume training by loading 
-    # previous weight's state dictionaries). 
-    init_epoch = 0
-    best_iou = -1
-    best_epoch = -1
-    if 'WEIGHTS' in cfg.CONST and cfg.TRAIN.RESUME_TRAIN:
+    checkpoint = None
+    if cfg.TRAIN.RESUME_TRAIN:
         logging.info(f'Recovering from {cfg.CONST.WEIGHTS} ...')
-        checkpoint = torch.load(cfg.CONST.WEIGHTS, weights_only=False)
-        init_epoch = checkpoint['epoch_idx']
-        best_iou = checkpoint['best_iou']
-        best_epoch = checkpoint['best_epoch']
+        checkpoint = utils.checkpoint.read(cfg.CONST.WEIGHTS)
+        cfg = utils.checkpoint.apply_arch(cfg, checkpoint)
 
-        encoder.load_state_dict(checkpoint['encoder_state_dict'])
-        decoder.load_state_dict(checkpoint['decoder_state_dict'])
-        if cfg.NETWORK.USE_REFINER:
-            refiner.load_state_dict(checkpoint['refiner_state_dict'])
-        if cfg.NETWORK.USE_MERGER:
-            merger.load_state_dict(checkpoint['merger_state_dict'])
-        if 'scaler_state_dict' in checkpoint:
+    train_data_loader = build_train_loader(cfg)
+    val_data_loader = build_val_loader(cfg)
+    models = build_models(cfg)
+    for name, model in models.items():
+        logging.info(f'Parameters in {name}: {utils.helpers.count_parameters(model)}.')
+    if checkpoint is not None:
+        utils.checkpoint.load_models(checkpoint, models)
+    models = {k: m.to(device) for k, m in models.items()}
+    if torch.cuda.device_count() > 1:
+        models = {k: torch.nn.DataParallel(m) for k, m in models.items()}
+
+    optimizer, scheduler = build_optimizer(cfg, models)
+    scaler = GradScaler(device.type, enabled=device.type == 'cuda')
+
+    init_epoch, best_iou, best_epoch, max_train_views = 0, -1.0, -1, 0
+    if checkpoint is not None:
+        init_epoch = checkpoint['epoch_idx'] + 1   # epoch_idx is the last COMPLETED epoch
+        max_train_views = checkpoint.get('max_train_views', 0)
+        if 'optimizer_state_dict' in checkpoint:
+            optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+            scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
             scaler.load_state_dict(checkpoint['scaler_state_dict'])
+            utils.checkpoint.set_rng_state(checkpoint['rng_state'])
+            best_iou, best_epoch = checkpoint['best_iou'], checkpoint['best_epoch']
+        else:
+            logging.warning('Legacy checkpoint: weights only. Optimizer starts fresh and best IoU '
+                            'is reset (it was recorded with a different selection rule).')
 
-        logging.info(f'Recover complete. Current epoch #{init_epoch}, Best IoU = {best_iou:.4f} at epoch #{best_epoch}.')
-
-    # Summary writer for TensorBoard to monitor training progress using metrics like loss and IoU.
-    output_dir = os.path.join(cfg.DIR.OUT_PATH, dt.now().isoformat())
+    output_dir = os.path.join(cfg.DIR.OUT_PATH, dt.now().strftime('%Y%m%d-%H%M%S-%f'))
     cfg.DIR.LOGS = os.path.join(output_dir, 'logs')
     cfg.DIR.CHECKPOINTS = os.path.join(output_dir, 'checkpoints')
+    os.makedirs(output_dir, exist_ok=True)
+    with open(os.path.join(output_dir, 'config.json'), 'w', encoding='utf-8') as file:
+        json.dump(cfg, file, indent=2)
     train_writer = SummaryWriter(os.path.join(cfg.DIR.LOGS, 'train'))
-    val_writer = SummaryWriter(os.path.join(cfg.DIR.LOGS, 'test'))
+    val_writer = SummaryWriter(os.path.join(cfg.DIR.LOGS, 'val'))
 
-    # Training loop
     for epoch_idx in range(init_epoch, cfg.TRAIN.NUM_EPOCHS):
-        # Tick / tock
-        epoch_start_time = time()
+        start = time()
+        coarse_losses, final_losses = AverageMeter(), AverageMeter()
+        for model in models.values():
+            model.train()   # validation switches to eval, so set this every epoch
 
-        # Batch average metrics
-        batch_time = AverageMeter()
-        data_time = AverageMeter()
-        encoder_losses = AverageMeter()
-        refiner_losses = AverageMeter()
-
-        # Switch models to training mode
-        encoder.train()
-        decoder.train()
-        merger.train()
-        refiner.train()
-
-        batch_end_time = time()
-        n_batches = len(train_data_loader)
-        for batch_idx, (taxonomy_names, sample_names, rendering_images,
-                        ground_truth_volumes) in enumerate(train_data_loader):
-            # Measure data time
-            data_time.update(time() - batch_end_time)
-
-            # Get data from data loader and move to GPU
-            rendering_images = utils.helpers.var_or_cuda(rendering_images)
-            ground_truth_volumes = utils.helpers.var_or_cuda(ground_truth_volumes)
-
-            # Clip input images to prevent extreme values
-            rendering_images = torch.clamp(rendering_images, min=-1, max=1)
-            ground_truth_volumes = torch.clamp(ground_truth_volumes, min=0, max=1)
-
-            # Check device consistency
-            assert rendering_images.device == ground_truth_volumes.device == next(encoder.parameters()).device, \
-                "Device mismatch between data and model"
-
-            # FORWARD PASS: Feed input data to model and compute output
-            # Wrap forward pass in autocast context manager
-            with autocast(device_type=device.type, enabled=True):
-                # Train the encoder, decoder, refiner, and merger
-                # 2D input images are fed into the Encoder, which extracts powerful 2D features
-                image_features = encoder(rendering_images)
-                # Takes 2D features and 'lifts' them into an initial coarse 3D voxel volume and additional raw 3D features
-                raw_features, generated_volumes = decoder(image_features)
-
-                # Intelligently combines these individual view predictions into a single, unified volume
-                if cfg.NETWORK.USE_MERGER and epoch_idx >= cfg.TRAIN.EPOCH_START_USE_MERGER:
-                    generated_volumes = merger(raw_features, generated_volumes)
-                else:
-                    generated_volumes = torch.mean(generated_volumes, dim=1)
-
-                # calculate the loss for this generated_volume against the ground_truth_volumes
-                encoder_loss = bce_loss(generated_volumes, ground_truth_volumes)
-
-                # Refines generated_volumes by adding finer details
-                if cfg.NETWORK.USE_REFINER and epoch_idx >= cfg.TRAIN.EPOCH_START_USE_REFINER:
-                    generated_volumes = refiner(generated_volumes)
-                    # Separate loss is calculated for the Refiner's output
-                    refiner_loss = bce_loss(generated_volumes, ground_truth_volumes)
-                else:
-                    refiner_loss = encoder_loss
-
-                # Combine losses for single backward pass
-                total_loss = encoder_loss + (refiner_loss if cfg.NETWORK.USE_REFINER and 
-                                             epoch_idx >= cfg.TRAIN.EPOCH_START_USE_REFINER else 0)
-
-            # BACKWARD PASS (BACKPROPOGATION): calculates the gradients of the loss function                                  
-            # Gradient descent ( clear old gradients before calculating new ones)
-            encoder.zero_grad()
-            decoder.zero_grad()
-            refiner.zero_grad()
-            merger.zero_grad()
-
-            # Single backward pass.
-            # scaler.scale() adjusts the loss to prevent underflow issues with FP16 (e.g. NaN)
-            scaler.scale(total_loss).backward()
-
-            # Unscale gradients for clipping
-            # Before applying gradient clipping, gradients are unscaled back to their original magnitude
-            scaler.unscale_(encoder_solver)
-            scaler.unscale_(decoder_solver)
-            scaler.unscale_(refiner_solver)
-            scaler.unscale_(merger_solver)
-
-            # Clip gradients to prevent gradient explosion and stabalize training
-            torch.nn.utils.clip_grad_norm_(encoder.parameters(), max_norm=1.0)
-            torch.nn.utils.clip_grad_norm_(decoder.parameters(), max_norm=1.0)
-            torch.nn.utils.clip_grad_norm_(refiner.parameters(), max_norm=1.0)
-            torch.nn.utils.clip_grad_norm_(merger.parameters(), max_norm=1.0)
-
-            # Optimizer steps
-            # updates the network weights using the calculated gradients
-            # scaler.step() intelligently handles the unscaling and updating process for mixed precision
-            scaler.step(encoder_solver)
-            scaler.step(decoder_solver)
-            if cfg.NETWORK.USE_REFINER and epoch_idx >= cfg.TRAIN.EPOCH_START_USE_REFINER:
-                scaler.step(refiner_solver)
-            if cfg.NETWORK.USE_MERGER and epoch_idx >= cfg.TRAIN.EPOCH_START_USE_MERGER:
-                scaler.step(merger_solver)
-            # adjusts the scaling factor for the next iteration based on whether gradients overflowed
-            scaler.update()
-
-            # Append loss to average metrics
-            encoder_losses.update(encoder_loss.item())
-            refiner_losses.update(refiner_loss.item())
-
-            # Append loss to TensorBoard
-            n_itr = epoch_idx * n_batches + batch_idx
-            train_writer.add_scalar('EncoderDecoder/BatchLoss', encoder_loss.item(), n_itr)
-            train_writer.add_scalar('Refiner/BatchLoss', refiner_loss.item(), n_itr)
-
-            # Tick / tock
-            batch_time.update(time() - batch_end_time)
-            batch_end_time = time()
-            logging.info(
-                f'[Epoch {epoch_idx + 1}/{cfg.TRAIN.NUM_EPOCHS}][Batch {batch_idx + 1}/{n_batches}] '
-                f'BatchTime = {batch_time.val:.3f} (s) DataTime = {data_time.val:.3f} (s) '
-                f'EDLoss = {encoder_loss.item():.4f} RLoss = {refiner_loss.item():.4f}')
-
-        # Adjust learning rate
-        # This triggers the learning rate decay according to the predefined milestones
-        encoder_lr_scheduler.step()
-        decoder_lr_scheduler.step()
-        refiner_lr_scheduler.step()
-        merger_lr_scheduler.step()
-
-        # Append epoch loss to TensorBoard
-        train_writer.add_scalar('EncoderDecoder/EpochLoss', encoder_losses.avg, epoch_idx + 1)
-        train_writer.add_scalar('Refiner/EpochLoss', refiner_losses.avg, epoch_idx + 1)
-
-        # Tick / tock
-        epoch_end_time = time()
-        logging.info(
-                f'[Epoch {epoch_idx + 1}/{cfg.TRAIN.NUM_EPOCHS}] EpochTime = {epoch_end_time - epoch_start_time:.3f} (s) '
-                f'EDLoss = {encoder_losses.avg:.4f} RLoss = {refiner_losses.avg:.4f}')
-
-        # Update Number of Rendering Views
-        # adds variability to the training data
+        n_views = train_data_loader.dataset.n_views_rendering
         if cfg.TRAIN.UPDATE_N_VIEWS_RENDERING:
-            n_views_rendering = random.randint(1, cfg.CONST.N_VIEWS_RENDERING)
-            train_data_loader.dataset.set_n_views_rendering(n_views_rendering)
-            logging.info(
-                  f'Epoch [{epoch_idx + 2}/{cfg.TRAIN.NUM_EPOCHS}] Update #RenderingViews to {n_views_rendering}')
+            n_views = random.randint(1, cfg.CONST.N_VIEWS_RENDERING)
+            train_data_loader.dataset.set_n_views_rendering(n_views)
+        max_train_views = max(max_train_views, n_views)
 
-        # Validate the training models
-        iou = test_net(cfg, epoch_idx + 1, output_dir, val_data_loader, val_writer, encoder, decoder, refiner, merger)
+        n_batches = len(train_data_loader)
+        for batch_idx, (_, _, images, ground_truth) in enumerate(train_data_loader):
+            images = utils.helpers.var_or_cuda(images)         # no clamping of normalised images
+            ground_truth = utils.helpers.var_or_cuda(ground_truth)
+            coarse_loss, final_loss = train_step(cfg, models, optimizer, scaler, images,
+                                                 ground_truth, epoch_idx, device)
+            if not math.isfinite(final_loss):
+                logging.warning('Non-finite loss at epoch %d batch %d.', epoch_idx + 1, batch_idx + 1)
+            coarse_losses.update(coarse_loss)
+            final_losses.update(final_loss)
+            n_itr = epoch_idx * n_batches + batch_idx
+            train_writer.add_scalar('EncoderDecoder/BatchLoss', coarse_loss, n_itr)
+            train_writer.add_scalar('Refiner/BatchLoss', final_loss, n_itr)
+            logging.info(f'[Epoch {epoch_idx + 1}/{cfg.TRAIN.NUM_EPOCHS}][Batch {batch_idx + 1}/{n_batches}] '
+                         f'EDLoss = {coarse_loss:.4f} RLoss = {final_loss:.4f}')
+        scheduler.step()
 
-        # Save weights to file
-        # Save Checkpoints either at a fixed frequency (SAVE_FREQ) or
-        # If the current IoU > previous IoU, Save weight as 'best.pth'
-        if (epoch_idx + 1) % cfg.TRAIN.SAVE_FREQ == 0 or iou > best_iou:
-            file_name = f'checkpoint-epoch-{epoch_idx + 1:03d}.pth'
-            if iou > best_iou:
-                best_iou = iou
-                best_epoch = epoch_idx
-                file_name = 'checkpoint-best.pth'
+        train_writer.add_scalar('EncoderDecoder/EpochLoss', coarse_losses.avg, epoch_idx + 1)
+        train_writer.add_scalar('Refiner/EpochLoss', final_losses.avg, epoch_idx + 1)
+        logging.info(f'[Epoch {epoch_idx + 1}] {time() - start:.0f}s EDLoss = {coarse_losses.avg:.4f} '
+                     f'RLoss = {final_losses.avg:.4f}')
 
-            output_path = os.path.join(cfg.DIR.CHECKPOINTS, file_name)
-            if not os.path.exists(cfg.DIR.CHECKPOINTS):
-                os.makedirs(cfg.DIR.CHECKPOINTS)
+        # Validation split only, same 0-based epoch_idx as training.
+        summary = test_net(cfg, epoch_idx, output_dir, val_data_loader, val_writer,
+                           split='val', surface=cfg.TEST.SURFACE_DURING_VAL, **models)
+        iou = summary['overall']['iou']
 
-            checkpoint = {
-                'epoch_idx': int(epoch_idx),
-                'best_iou': float(best_iou),
-                'best_epoch': int(best_epoch),
-                'encoder_state_dict': encoder.state_dict(),
-                'decoder_state_dict': decoder.state_dict(),
-                'scaler_state_dict': scaler.state_dict(),
-            }
-            if cfg.NETWORK.USE_REFINER:
-                checkpoint['refiner_state_dict'] = refiner.state_dict()
-            if cfg.NETWORK.USE_MERGER:
-                checkpoint['merger_state_dict'] = merger.state_dict()
+        is_best = iou > best_iou
+        if is_best:
+            best_iou, best_epoch = iou, epoch_idx
+        state = dict(epoch_idx=epoch_idx, best_iou=best_iou, best_epoch=best_epoch,
+                     max_train_views=max_train_views, selection=f'val_iou@{cfg.TEST.EVAL_THRESH:g}',
+                     optimizer_state_dict=optimizer.state_dict(),
+                     scheduler_state_dict=scheduler.state_dict(),
+                     scaler_state_dict=scaler.state_dict(), rng_state=utils.checkpoint.rng_state())
+        names = ['checkpoint-last.pth']
+        if is_best:
+            names.append('checkpoint-best.pth')
+        if (epoch_idx + 1) % cfg.TRAIN.SAVE_FREQ == 0:
+            names.append(f'checkpoint-epoch-{epoch_idx + 1:03d}.pth')
+        for name in names:
+            utils.checkpoint.save(os.path.join(cfg.DIR.CHECKPOINTS, name), cfg, models, **state)
 
-            torch.save(checkpoint, output_path)
-            logging.info(f'Saved checkpoint to {output_path} ...')
+        if epoch_callback is not None:
+            epoch_callback(epoch_idx, iou)
 
-    # Close SummaryWriter for TensorBoard
     train_writer.close()
     val_writer.close()
+    return best_iou

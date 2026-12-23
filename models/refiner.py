@@ -10,6 +10,12 @@ class Refiner(torch.nn.Module):
     def __init__(self, cfg):
         super(Refiner, self).__init__()
         self.cfg = cfg
+        # Input and output are logits.
+        # 'residual' : out = in + delta
+        # 'legacy'   : out = (in + delta) / 2, which halves the input logits
+        self.mode = cfg.NETWORK.REFINER_MODE
+        if self.mode not in ('residual', 'legacy'):
+            raise ValueError(f'Unknown REFINER_MODE {self.mode}')
 
         # Layer Definition
         # 3D Downsampling Path (Layer 1 --> Layer 3)
@@ -100,7 +106,9 @@ class Refiner(torch.nn.Module):
         volumes_16_r = volumes_16_l + self.layer7(volumes_8_r)
         # print(volumes_16_r.size())       # torch.Size([batch_size, 32, 16, 16, 16])
         # The final upsampling step by layer8 brings the resolution back to 32x32x32 and 1 channel
-        volumes_32_r = (volumes_32_l + self.layer8(volumes_16_r)) * 0.5
+        volumes_32_r = volumes_32_l + self.layer8(volumes_16_r)
+        if self.mode == 'legacy':
+            volumes_32_r = volumes_32_r * 0.5
         # print(volumes_32_r.size())       # torch.Size([batch_size, 1, 32, 32, 32])
 
         return volumes_32_r.squeeze(dim=1)

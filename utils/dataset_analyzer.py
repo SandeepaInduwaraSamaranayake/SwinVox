@@ -5,7 +5,7 @@
 
 import numpy as np
 import os
-import scipy.ndimage
+import cv2
 import sys
 
 from datetime import datetime as dt
@@ -50,13 +50,13 @@ def main():
                 n_files += 1
                 total_files += 1
 
-                img = scipy.ndimage.imread(file_path)
+                img = cv2.cvtColor(cv2.imread(file_path), cv2.COLOR_BGR2RGB).astype(np.float64)
                 img_mean = np.mean(img, axis=(0, 1))
-                img_std = np.var(img, axis=(0, 1))
+                img_var = np.var(img, axis=(0, 1))
                 mean += img_mean
-                std += img_std
+                std += img_var
         # print('[INFO] %s %d folders found, %d files found.' % (dt.now(), n_folders, n_files))
-    print('[INFO] %s Mean = %s, Std = %s' % (dt.now(), mean / total_files, np.sqrt(std) / total_files))
+    print('[INFO] %s Mean = %s, Std = %s' % (dt.now(), mean / total_files, np.sqrt(std / total_files)))
 
 
 if __name__ == '__main__':

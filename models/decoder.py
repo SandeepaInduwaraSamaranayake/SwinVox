@@ -14,7 +14,13 @@ class Decoder(nn.Module):
 
         # spatially downsamples the 7x7 2D features from the Encoder to a 2x2 resolution
         # preparing them for transformation into a small 3D cube.
+        # 'pool'    : original; 256x7x7 is average-pooled to 256x2x2 and copied in depth
+        # 'reshape' : ablation; all 256*7*7 = 1568*2*2*2 values seed the volume (Pix2Vox++/A style)
+        self.mode = cfg.NETWORK.DECODER_MODE
+        if self.mode not in ('pool', 'reshape'):
+            raise ValueError(f'Unknown DECODER_MODE {self.mode}')
         self.spatial_reduce = nn.AdaptiveAvgPool2d((2, 2))  # [256, 7, 7] -> [256, 2, 2]
+        in_channels = 1568 if self.mode == 'reshape' else 256
 
         # Layer Definition (3D Transposed Convolutions/deconvolutions)
         # ConvTranspose3d : upsample the volumetric features, gradually increasing the spatial resolution of the 3D grid
@@ -22,7 +28,10 @@ class Decoder(nn.Module):
         # ReLU : Activation function to introduce non-linearity, allowing the network to learn complex mappings
         # Stride =2 : doubles the output spatial dimension
         self.layer1 = torch.nn.Sequential(
-            torch.nn.ConvTranspose3d(256, 128, kernel_size=(6, 4, 4), stride=2, bias=cfg.NETWORK.TCONV_USE_BIAS, padding=(2, 1, 1)),
+            torch.nn.ConvTranspose3d(in_channels, 128,
+                                     kernel_size=4 if self.mode == 'reshape' else (6, 4, 4),
+                                     stride=2, bias=cfg.NETWORK.TCONV_USE_BIAS,
+                                     padding=1 if self.mode == 'reshape' else (2, 1, 1)),
             torch.nn.BatchNorm3d(128),
             torch.nn.ReLU()
         )
@@ -54,20 +63,11 @@ class Decoder(nn.Module):
             combined_features = image_features.view(batch_size * n_views, channels, height, width)
             #logging.info(f"[Decoder] Combined features shape: {combined_features.shape}")                           # e.g., [64*24, 256, 7, 7]
 
-            # Apply spatial dimension reduction using AdaptiveAvgPool2d
-            # [batch_size * n_views, 256, 7, 7] -> [batch_size * n_views, 256, 2, 2]
-            gen_volume = self.spatial_reduce(combined_features)
-            #logging.info(f"[Decoder] After spatial_reduce: {gen_volume.shape}")                                     # e.g., [64*24, 256, 2, 2]
-
-            # Replicate the 2D features along a new depth dimension to create a 2x2x2 small initial cube
-            # .unsqueeze(2) adds a new dimension
-            # .expand(-1, -1, 2, -1, -1) replicates the existing data twice along this new dimension
-            # .contiguous() ensures the memory layout is correct for subsequent 3D operations
-            # [batch_size * n_views, 256, 2, 2] -> [batch_size * n_views, 256, 2, 2, 2]
-            gen_volume = gen_volume.unsqueeze(2).expand(-1, -1, 2, -1, -1).contiguous()
-            # -1 in expand means "don't change this dimension's size", useful when batch_size*n_views is variable
-            #logging.info(f"[Decoder] After unsqueeze and expand for 3D init: {gen_volume.shape}")                   # e.g., [64*24, 256, 2, 2, 2]
-
+            if self.mode == 'reshape':
+                gen_volume = combined_features.reshape(batch_size * n_views, 1568, 2, 2, 2)
+            else:
+                gen_volume = self.spatial_reduce(combined_features)          # [B*V, 256, 2, 2]
+                gen_volume = gen_volume.unsqueeze(2).expand(-1, -1, 2, -1, -1).contiguous()
 
             # Process through layers
             gen_volume = self.layer1(gen_volume)                                                                     # [batch_size * n_views, 128, 4, 4, 4]

@@ -70,11 +70,10 @@ def get_volume_views(volume, save_dir, prefix, sample_idx, epoch_idx):
     
     # Convert the figure canvas to an image
     fig.canvas.draw()
-    img = np.frombuffer(fig.canvas.tostring_argb(), dtype=np.uint8)
-    img = img.reshape(fig.canvas.get_width_height()[::-1] + (4, ))
+    img = np.asarray(fig.canvas.buffer_rgba())
 
-    # Convert from ARGB to RGB. Keep only the RGB channels
-    img = img[:, :, 1:4]
+    # Keep only the RGB channels
+    img = img[:, :, :3].copy()
 
     # Transpose the image to be in [C, H, W] format, which is expected by TensorBoard. This ensures that the returned image is in [C, H, W] format, where C is the number of channels (e.g., 3 for RGB), and H and W are the height and width, respectively. This is the format expected by TensorBoard's add_image method.
     img = np.transpose(img, (2, 0, 1))  # Convert from (H, W, C) to (C, H, W)
