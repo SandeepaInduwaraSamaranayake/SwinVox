@@ -1,6 +1,12 @@
-Pre-Trained-Models/*
-output/*
-__pycache__/*
+# Pre-trained models
+Pre-Trained-Models/
+
+# Training outputs
+output/
+
+# Python cache directories
+__pycache__/
+
+# YAPF configuration
 .style.yapf
 .yapfignore
-**/__pycache__/
