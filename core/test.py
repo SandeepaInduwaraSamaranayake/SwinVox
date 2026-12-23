@@ -135,3 +135,6 @@ def print_summary(cfg, summary, taxonomies):
         print('\t'.join([label, '', ''] + [f'{summary[label][c]:.4f}' for c in columns]))
     sweep = {k.split('@')[1]: round(v, 4) for k, v in summary['overall'].items() if k.startswith('sweep_')}
     print(f'IoU sweep (diagnostic only, do not select on test): {sweep}\n')
+
+# Prevent pytest from collecting this function as a test case.
+test_net.__test__ = False
