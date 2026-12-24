@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
-#
-# Developed by Sandeepa Samaranayake <sandeepasamaranayake@outlook.com> 
-
 """Checkpoint I/O and compatibility with checkpoints written before the fixes."""
 import copy
 import logging
 import os
 import random
 
+import cv2
 import numpy as np
 import torch
 
@@ -98,6 +96,7 @@ def seed_everything(seed):
 
 
 def seed_worker(_worker_id):
+    cv2.setNumThreads(0)   # workers are already parallel
     seed = torch.initial_seed() % 2 ** 32
     random.seed(seed)
     np.random.seed(seed)

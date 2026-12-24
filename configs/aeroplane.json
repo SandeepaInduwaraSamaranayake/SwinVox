@@ -1,0 +1,3 @@
+{
+  "DATASETS.SHAPENET.TAXONOMY_FILE_PATH": "./datasets/ShapeNet_aeroplane_category.json"
+}

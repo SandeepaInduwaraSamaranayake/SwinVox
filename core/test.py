@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 #
-# Developed by Sandeepa Samaranayake <sandeepasamaranayake@outlook.com>
-
+# Developed by Haozhe Xie <cshzxie@gmail.com>
+# Modified  by Sandeepa Samaranayake <sandeepasamaranayake@outlook.com>
 """Evaluation. Loss, IoU, voxel F1 and surface F-Score for one dataset split."""
 
 import json
@@ -27,7 +27,8 @@ from utils.evaluator import Evaluator
 def test_net(cfg, epoch_idx=-1, output_dir=None, test_data_loader=None, test_writer=None,
              encoder=None, decoder=None, refiner=None, merger=None, split='test', surface=None):
     """Return the Evaluator summary. Without models, loads cfg.CONST.WEIGHTS."""
-    use_merger = True
+    use_merger = not cfg.TEST.MEAN_FUSION   # test-time ablation: average the views
+    merger_untrained = False
     loaded = encoder is None or decoder is None
     if loaded:
         logging.info(f'Loading weights from {cfg.CONST.WEIGHTS} ...')
@@ -37,13 +38,13 @@ def test_net(cfg, epoch_idx=-1, output_dir=None, test_data_loader=None, test_wri
         epoch_idx = checkpoint['epoch_idx']
         if checkpoint.get('max_train_views') == 1 and cfg.CONST.N_VIEWS_RENDERING > 1:
             logging.warning('Merger was never trained (single-view checkpoint): averaging views.')
-            use_merger = False
+            use_merger, merger_untrained = False, True
         encoder, decoder = Encoder(cfg), Decoder(cfg)
         refiner, merger = Refiner(cfg), Merger(cfg)
         utils.checkpoint.load_models(checkpoint, dict(encoder=encoder, decoder=decoder,
                                                       refiner=refiner, merger=merger))
         attention = encoder.cross_view_attention
-        if not use_merger and attention is not None:
+        if merger_untrained and attention is not None:
             attention.independent_views = True  # ignored by 'spatial', which is identity untrained
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         encoder, decoder, refiner, merger = (m.to(device) for m in (encoder, decoder, refiner, merger))
@@ -55,7 +56,7 @@ def test_net(cfg, epoch_idx=-1, output_dir=None, test_data_loader=None, test_wri
             dataset_type, cfg.CONST.N_VIEWS_RENDERING,
             utils.data_transforms.build_transforms(cfg, train=False))
         test_data_loader = torch.utils.data.DataLoader(
-            dataset, batch_size=1, num_workers=cfg.CONST.NUM_WORKER, pin_memory=True, shuffle=False)
+            dataset, batch_size=cfg.TEST.BATCH_SIZE, num_workers=cfg.CONST.NUM_WORKER, pin_memory=True, shuffle=False)
 
     with open(cfg.DATASETS[cfg.DATASET.TEST_DATASET.upper()].TAXONOMY_FILE_PATH, encoding='utf-8') as file:
         taxonomies = {t['taxonomy_id'] if 'taxonomy_id' in t else t['taxonomy_name']: t
@@ -71,32 +72,33 @@ def test_net(cfg, epoch_idx=-1, output_dir=None, test_data_loader=None, test_wri
     for model in (encoder, decoder, refiner, merger):
         model.eval()
 
-    n_samples = len(test_data_loader)
-    for sample_idx, (taxonomy_id, sample_name, images, ground_truth) in enumerate(test_data_loader):
-        taxonomy_id = taxonomy_id[0] if isinstance(taxonomy_id[0], str) else taxonomy_id[0].item()
-        sample_name = sample_name[0]
-
+    n_samples = 0
+    for batch_idx, (taxonomy_ids, sample_names, images, ground_truth) in enumerate(test_data_loader):
         with torch.no_grad():
             images = utils.helpers.var_or_cuda(images)
             ground_truth = utils.helpers.var_or_cuda(ground_truth)
+            # Full precision, so reported metrics do not depend on the training precision.
             coarse, final, _ = forward_volumes(cfg, encoder, decoder, refiner, merger,
                                                images, epoch_idx, use_merger)
-            # Same scale as the training losses (no x10).
-            losses['coarse'] += bce_loss(coarse, ground_truth).item()
-            losses['final'] += bce_loss(final, ground_truth).item()
+            size = len(sample_names)
+            losses['coarse'] += bce_loss(coarse, ground_truth).item() * size
+            losses['final'] += bce_loss(final, ground_truth).item() * size
             probability = torch.sigmoid(final)
+        n_samples += size
 
-        row = evaluator.add(taxonomy_id, sample_name, probability[0].cpu().numpy(),
-                            ground_truth[0].cpu().numpy())
+        probabilities, truths = probability.cpu().numpy(), ground_truth.cpu().numpy()
+        for i in range(size):
+            taxonomy_id = taxonomy_ids[i] if isinstance(taxonomy_ids[i], str) else taxonomy_ids[i].item()
+            row = evaluator.add(taxonomy_id, sample_names[i], probabilities[i], truths[i])
+            logging.debug(f'{taxonomy_id}/{sample_names[i]} {row}')
 
-        if output_dir and test_writer and sample_idx < 3:
+        if output_dir and test_writer and batch_idx == 0:
             img_dir = os.path.join(output_dir, 'images')
-            gv = utils.helpers.get_volume_views(probability.cpu().numpy(), img_dir, 'GV', sample_idx, epoch_idx)
-            test_writer.add_image(f'Model{sample_idx:02d}/Reconstructed', gv, epoch_idx)
-            gt = utils.helpers.get_volume_views(ground_truth.cpu().numpy(), img_dir, 'GT', sample_idx, epoch_idx)
-            test_writer.add_image(f'Model{sample_idx:02d}/GroundTruth', gt, epoch_idx)
-
-        logging.debug(f'Sample[{sample_idx + 1}/{n_samples}] {taxonomy_id}/{sample_name} {row}')
+            for i in range(min(3, size)):
+                gv = utils.helpers.get_volume_views(probabilities[i:i + 1], img_dir, 'GV', i, epoch_idx)
+                test_writer.add_image(f'Model{i:02d}/Reconstructed', gv, epoch_idx)
+                gt = utils.helpers.get_volume_views(truths[i:i + 1], img_dir, 'GT', i, epoch_idx)
+                test_writer.add_image(f'Model{i:02d}/GroundTruth', gt, epoch_idx)
 
     summary = evaluator.summary()
     summary['split'] = split
@@ -135,6 +137,4 @@ def print_summary(cfg, summary, taxonomies):
         print('\t'.join([label, '', ''] + [f'{summary[label][c]:.4f}' for c in columns]))
     sweep = {k.split('@')[1]: round(v, 4) for k, v in summary['overall'].items() if k.startswith('sweep_')}
     print(f'IoU sweep (diagnostic only, do not select on test): {sweep}\n')
-
-# Prevent pytest from collecting this function as a test case.
 test_net.__test__ = False

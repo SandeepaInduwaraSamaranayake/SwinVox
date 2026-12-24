@@ -1,7 +1,3 @@
-# -*- coding: utf-8 -*-
-#
-# Developed by Sandeepa Samaranayake <sandeepasamaranayake@outlook.com>
-
 import unittest
 
 import numpy as np

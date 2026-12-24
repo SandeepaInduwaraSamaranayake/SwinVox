@@ -1,7 +1,3 @@
-# -*- coding: utf-8 -*-
-#
-# Developed by Sandeepa Samaranayake <sandeepasamaranayake@outlook.com>
-
 """PyTorch tests. Run with `pytest -q` (no downloads, no ShapeNet, CPU is enough)."""
 import copy
 import glob
@@ -144,3 +140,44 @@ class EndToEndTest(unittest.TestCase):
             summary = test_net(t, split='test')
             self.assertEqual(summary['overall']['n_samples'], 1)
             self.assertIn('fscore@0.01', summary['overall'])
+
+
+class EfficiencyTests(unittest.TestCase):
+    def test_accumulation_matches_full_batch(self):
+        """Eval mode fixes BatchNorm and dropout, so two micro-batches must equal one batch."""
+        c = config()
+        c.TRAIN.GRAD_CLIP = 1e9
+        torch.manual_seed(0)
+        full = {k: m.eval() for k, m in build_models(c).items()}
+        split = copy.deepcopy(full)
+        images = torch.randn(4, 1, 3, 224, 224)
+        truth = (torch.rand(4, 32, 32, 32) > 0.9).float()
+        scaler = torch.amp.GradScaler('cpu', enabled=False)
+        cpu = torch.device('cpu')
+
+        def sgd(models):
+            return torch.optim.SGD(models['decoder'].parameters(), lr=1.0)
+
+        train_step(c, full, sgd(full), scaler, images, truth, 0, cpu)
+        optimizer = sgd(split)
+        for i in range(2):
+            part = slice(2 * i, 2 * i + 2)
+            train_step(c, split, optimizer, scaler, images[part], truth[part], 0, cpu,
+                       first=i == 0, last=i == 1, group_size=2)
+        for a, b in zip(full['decoder'].parameters(), split['decoder'].parameters()):
+            torch.testing.assert_close(a, b, rtol=1e-3, atol=1e-4)
+
+    def test_gradient_checkpointing_gives_same_gradients(self):
+        from models.swin_transformer import SwinTransformer
+        torch.manual_seed(0)
+        plain = SwinTransformer(config(), pretrained=False).train()
+        saving = copy.deepcopy(plain)
+        saving.cfg = config()
+        saving.cfg.TRAIN.GRAD_CHECKPOINT = True
+        x = torch.randn(2, 3, 224, 224)
+        grads = []
+        for model in (plain, saving):
+            torch.manual_seed(1)
+            sum(f.mean() for f in model(x)).backward()
+            grads.append(model.model.patch_embed.proj.weight.grad.clone())
+        torch.testing.assert_close(grads[0], grads[1])

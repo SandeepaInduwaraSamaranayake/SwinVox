@@ -5,6 +5,7 @@
 import torch
 import torch.nn as nn
 import timm
+from torch.utils.checkpoint import checkpoint
 import logging
 
 class SwinTransformer(nn.Module):
@@ -63,7 +64,10 @@ class SwinTransformer(nn.Module):
             x = torch.nn.functional.interpolate(x, size=(self.img_size, self.img_size), mode='bilinear', align_corners=False)
 
         # Extract features
-        features = self.model(x)  # list of feature tensors of selected stages: e.g., [[batch_size, H, W, C]]
+        if self.cfg.TRAIN.GRAD_CHECKPOINT and self.training and torch.is_grad_enabled():
+            features = checkpoint(self.model, x, use_reentrant=False)
+        else:
+            features = self.model(x)  # list of [batch_size, H, W, C]
 
         # Process each stage
         final_features = []

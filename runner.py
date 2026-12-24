@@ -21,7 +21,6 @@ from config import cfg
 from core.train import train_net
 from core.test import test_net
 from utils.lr_finder import find_lr
-from utils.optuna_tune import optuna_tune
 
 
 def get_args_from_command_line():
@@ -44,10 +43,6 @@ def get_args_from_command_line():
     parser.add_argument('--lr_find', 
                         dest='lr_find', 
                         help='Run Learning Rate Finder', 
-                        action='store_true')
-    parser.add_argument('--optuna_tune', 
-                        dest='optuna_tune', 
-                        help='Run Optuna hyperparameter tuning', 
                         action='store_true')
     parser.add_argument('--split', choices=['val', 'test'], default='test', help='Split used with --test')
     parser.add_argument('--views', type=int, default=None, help='Number of input views')
@@ -109,11 +104,6 @@ def main():
         find_lr(cfg) # Call the LR finder function
         logging.info('Then run normal training without the --lr_find flag.')
         sys.exit(0) # Exit after finding LR, user needs to manually update config
-
-    if args.optuna_tune:
-        optuna_tune(cfg)
-        logging.info('Then train with --config-file <out>/best_params.json.')
-        sys.exit(0)
 
     # Print config
     print('Use config:')

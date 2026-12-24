@@ -1,7 +1,3 @@
-# -*- coding: utf-8 -*-
-#
-# Developed by Sandeepa Samaranayake <sandeepasamaranayake@outlook.com>
-
 """Visual check of image/voxel pairing and orientation on real data.
 
 python -m tools.inspect_samples IMAGE.png MODEL.binvox OUT.png

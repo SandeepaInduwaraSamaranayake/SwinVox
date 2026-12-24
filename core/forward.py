@@ -1,7 +1,4 @@
 # -*- coding: utf-8 -*-
-#
-# Developed by Sandeepa Samaranayake <sandeepasamaranayake@outlook.com>
-
 """The single definition of the SwinVox forward pass, shared by all entry points."""
 import torch
 

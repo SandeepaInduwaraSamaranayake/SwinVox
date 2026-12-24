@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 # Developed by Sandeepa Samaranayake <sandeepasamaranayake@outlook.com>
-
 """Learning-rate range test. All groups are scaled together, keeping their ratios."""
 
 import logging

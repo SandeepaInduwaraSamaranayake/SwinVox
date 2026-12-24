@@ -1,7 +1,4 @@
 # -*- coding: utf-8 -*-
-#
-# Developed by Sandeepa Samaranayake <sandeepasamaranayake@outlook.com> 
-
 """Per-sample metric collection and aggregation (framework independent).
 
 Headline numbers use ONE threshold fixed in advance (cfg.TEST.EVAL_THRESH). The sweep
